@@ -45,7 +45,7 @@ final class SmsSender {
         Set<String> done=new HashSet<>(p.getStringSet(id+".done",Collections.emptySet()));
         if(!done.add(Integer.toString(part)))return;
         boolean failed=p.getBoolean(id+".failed",false)||!ok;
-        if(done.size()==total){
+        if(!"sending".equals(SmsLogic.result(done.size(),total,failed))){
             try{SmsStore.markSent(c,ContentUris.withAppendedId(SmsStore.SMS,id),!failed);}catch(RuntimeException ignored){}
             p.edit().remove(id+".total").remove(id+".done").remove(id+".failed").apply();
             if(failed)Alerts.failure(c,id);

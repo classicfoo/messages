@@ -6,8 +6,8 @@ final class SmsLogic {
         String n=raw.trim().replaceAll("[\\s().-]","");
         return n.matches("\\+?[0-9]{2,20}")?n:null;
     }
-    static String result(Set<Integer> completed,int total,boolean failed) {
-        if(total<1||completed.size()<total)return "sending";
+    static String result(int completed,int total,boolean failed) {
+        if(total<1||completed<total)return "sending";
         return failed?"failed":"sent";
     }
     static String initials(String name){

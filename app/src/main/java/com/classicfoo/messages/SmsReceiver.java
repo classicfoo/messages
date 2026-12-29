@@ -18,6 +18,7 @@ public final class SmsReceiver extends BroadcastReceiver {
        String address=parts[0].getOriginatingAddress();if(address==null)address="Unknown sender";
        StringBuilder text=new StringBuilder();for(SmsMessage part:parts)if(part!=null&&part.getMessageBody()!=null)text.append(part.getMessageBody());
        int sub=input.getIntExtra("subscription",input.getIntExtra("android.telephony.extra.SUBSCRIPTION_INDEX",SubscriptionManager.INVALID_SUBSCRIPTION_ID));
+       if(!SmsStore.ready(app))throw new IllegalStateException("SMS access missing");
        Uri saved=SmsStore.incoming(app,address,text.toString(),parts[0].getTimestampMillis(),sub);
        if(saved!=null)Alerts.received(app,address);
      }catch(RuntimeException ex){Alerts.show(app,3,"Could not save SMS","Switch back to your previous messaging app and check messages.",null);}
