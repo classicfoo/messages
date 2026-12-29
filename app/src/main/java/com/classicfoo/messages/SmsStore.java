@@ -5,6 +5,8 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.provider.*;
 import android.telephony.SubscriptionManager;
+import android.telephony.PhoneNumberUtils;
+import android.telephony.TelephonyManager;
 import android.Manifest;
 import android.content.pm.PackageManager;
 import java.util.*;
@@ -25,7 +27,7 @@ final class SmsStore {
         String state(){return type==5?"Failed":type==4||type==6?"Sending…":type==3?"Draft":type==2?"Sent":"";}
     }
     static class ThreadRow {
-        long id,date;String address,name,body;boolean unread;int type;
+        long id,date;String address,name,body,searchText="";boolean unread;int type;
         ThreadRow(Msg m,String n){id=m.thread;date=m.date;address=m.address;name=n;body=m.body;unread=m.incoming()&&m.unread;type=m.type;}
     }
     static Msg row(Cursor c){return new Msg(c.getLong(0),c.getLong(1),c.getString(2),c.getString(3),c.getLong(4),c.getInt(5),c.getInt(6)==0,c.getInt(7));}
@@ -37,27 +39,68 @@ final class SmsStore {
         }catch(RuntimeException ignored){}
         return address;
     }
-    static List<ThreadRow> inbox(Context c,String query,boolean unreadOnly){
+    private static String country(Context c){
+        try{TelephonyManager tm=c.getSystemService(TelephonyManager.class);String iso=tm==null?"":tm.getSimCountryIso();if(iso!=null&&iso.length()==2)return iso.toUpperCase(Locale.ROOT);}catch(RuntimeException ignored){}
+        return Locale.getDefault().getCountry();
+    }
+    private static String international(String value,String country){
+        try{return PhoneNumberUtils.formatNumberToE164(value,country);}catch(RuntimeException ignored){return null;}
+    }
+    private static Map<String,String> contactIndex(Context c,String country){
+        Map<String,String> index=new HashMap<>();
+        if(c.checkSelfPermission(Manifest.permission.READ_CONTACTS)!=PackageManager.PERMISSION_GRANTED)return index;
+        String[] columns={ContactsContract.CommonDataKinds.Phone.NUMBER,ContactsContract.CommonDataKinds.Phone.NORMALIZED_NUMBER,ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME};
+        // A single contact query avoids a separate slow provider lookup for every conversation.
+        try(Cursor cursor=c.getContentResolver().query(ContactsContract.CommonDataKinds.Phone.CONTENT_URI,columns,null,null,null)){
+            if(cursor!=null)while(cursor.moveToNext()){
+                String number=cursor.getString(0),normalized=cursor.getString(1),name=cursor.getString(2);
+                if(number==null||name==null||name.trim().isEmpty())continue;
+                String key=PhoneNumberUtils.normalizeNumber(number);
+                if(!key.isEmpty())index.putIfAbsent(key,name);
+                if(normalized!=null&&!normalized.isEmpty())index.putIfAbsent(normalized,name);
+                String e164=international(number,country);if(e164!=null)index.putIfAbsent(e164,name);
+            }
+        }catch(RuntimeException ignored){}
+        return index;
+    }
+    private static String indexedName(Map<String,String> contacts,String address,String country){
+        if(SmsLogic.recipient(address)==null)return address; // alphanumeric service senders remain literal
+        String exact=contacts.get(PhoneNumberUtils.normalizeNumber(address));
+        if(exact!=null)return exact;
+        String e164=international(address,country);
+        return e164==null?address:contacts.getOrDefault(e164,address);
+    }
+    static List<ThreadRow> snapshot(Context c){
         if(!ready(c))return Collections.emptyList();
-        String q=query==null?"":query.trim().toLowerCase(Locale.ROOT);
-        Map<Long,ThreadRow> result=new LinkedHashMap<>();Set<Long> matches=new HashSet<>();
-        Map<String,String> names=new HashMap<>();
+        String country=country(c);
+        Map<String,String> contacts=contactIndex(c,country);
+        Map<Long,ThreadRow> result=new LinkedHashMap<>();
+        Map<Long,StringBuilder> searchable=new HashMap<>();
+        // Walk the system SMS store once, building a small conversation row and an in-memory
+        // search index. Nothing is persisted outside the Android SMS store.
         try(Cursor cursor=c.getContentResolver().query(SMS,PROJECTION,"type != ?",new String[]{"3"},"date DESC, _id DESC")){
             if(cursor==null)return Collections.emptyList();
             while(cursor.moveToNext()){
                 Msg m=row(cursor);
                 ThreadRow r=result.get(m.thread);
                 if(r==null){
-                    String name=names.computeIfAbsent(m.address,a->contact(c,a));
-                    r=new ThreadRow(m,name);result.put(m.thread,r);
+                    r=new ThreadRow(m,indexedName(contacts,m.address,country));result.put(m.thread,r);
+                    searchable.put(m.thread,new StringBuilder((r.name+"\n"+r.address+"\n").toLowerCase(Locale.ROOT)));
                 }else r.unread|=m.incoming()&&m.unread;
-                if(q.isEmpty()||r.name.toLowerCase(Locale.ROOT).contains(q)||m.address.toLowerCase(Locale.ROOT).contains(q)||m.body.toLowerCase(Locale.ROOT).contains(q))matches.add(m.thread);
+                searchable.get(m.thread).append(m.body.toLowerCase(Locale.ROOT)).append('\n');
             }
         }
-        ArrayList<ThreadRow> out=new ArrayList<>();
-        for(ThreadRow r:result.values())if(matches.contains(r.id)&&(!unreadOnly||r.unread))out.add(r);
+        ArrayList<ThreadRow> out=new ArrayList<>(result.values());
+        for(ThreadRow r:out)r.searchText=searchable.get(r.id).toString();
         return out;
     }
+    static List<ThreadRow> filter(List<ThreadRow> rows,String query,boolean unreadOnly){
+        String q=query==null?"":query.trim().toLowerCase(Locale.ROOT);
+        ArrayList<ThreadRow> out=new ArrayList<>();
+        for(ThreadRow r:rows)if(SmsLogic.matches(r.searchText,r.unread,q,unreadOnly))out.add(r);
+        return out;
+    }
+    static List<ThreadRow> inbox(Context c,String query,boolean unreadOnly){return filter(snapshot(c),query,unreadOnly);}
     static List<Msg> thread(Context c,long id){
         if(!ready(c)||id<0)return Collections.emptyList();
         ArrayList<Msg> result=new ArrayList<>();
@@ -70,7 +113,12 @@ final class SmsStore {
     static void read(Context c,long thread,boolean read){
         if(!ready(c)||thread<0)return;
         ContentValues v=new ContentValues();v.put("read",read?1:0);if(read)v.put("seen",1);
-        c.getContentResolver().update(SMS,v,read?"thread_id = ?":"thread_id = ? AND type = 1",new String[]{Long.toString(thread)});
+        c.getContentResolver().update(SMS,v,read?"thread_id = ? AND type = 1 AND (read = 0 OR seen = 0)":"thread_id = ? AND type = 1 AND read = 1",new String[]{Long.toString(thread)});
+    }
+    static void markAllRead(Context c){
+        if(!ready(c))return;
+        ContentValues v=new ContentValues();v.put("read",1);v.put("seen",1);
+        c.getContentResolver().update(SMS,v,"type=1 AND read=0",null);
     }
     static void remove(Context c,long thread){
         if(!ready(c)||thread<0)throw new IllegalStateException("Messages is not the default SMS app.");

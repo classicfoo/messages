@@ -8,6 +8,9 @@ public final class SmsLogicTest {
   if(!"failed".equals(SmsLogic.result(2,2,true)))throw new AssertionError();
   if(!"sent".equals(SmsLogic.result(2,2,false)))throw new AssertionError();
   if(!"AC".equals(SmsLogic.initials("Alex Chen")))throw new AssertionError();
+  if(!SmsLogic.matches("alex chen\nold text\nlatest",true,"old text",false))throw new AssertionError("historic search");
+  if(SmsLogic.matches("alex",false,"alex",true))throw new AssertionError("read filter");
+  if(!SmsLogic.matches("alex",true,"",true))throw new AssertionError("unread filter");
   System.out.println("Recipient validation and multipart send-state tests passed.");
  }
 }

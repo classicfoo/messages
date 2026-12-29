@@ -10,6 +10,9 @@ final class SmsLogic {
         if(total<1||completed<total)return "sending";
         return failed?"failed":"sent";
     }
+    static boolean matches(String searchable,boolean unread,String query,boolean unreadOnly){
+        return (!unreadOnly||unread)&&(query.isEmpty()||searchable.contains(query));
+    }
     static String initials(String name){
         if(name==null||name.trim().isEmpty())return "?";
         String n=name.trim();
