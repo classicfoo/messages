@@ -29,9 +29,15 @@ public final class MainActivity extends Activity {
     private final ExecutorService inboxIO=Executors.newSingleThreadExecutor();
     private final Handler main=new Handler(Looper.getMainLooper());
     private final ExecutorService contactIO=Executors.newSingleThreadExecutor();
-    private boolean contactsDirty=true,contactsLoading,contactObserving;
+    private boolean contactFirst=true,contactsDirty=true,contactsLoading,contactObserving;
     private List<ContactSearch.Person> contactCache;
     private String contactsError="";
+    private FrameLayout inboxLayer,contactLayer;
+    private LinearLayout inboxTabs,scopeBar;
+    private Button scopeButton;
+    private ListView contactView;
+    private ContactAdapter contactAdapter;
+    private TextView contactEmpty;
     private ListView recipientList;
     private ContactAdapter recipientAdapter;
     private TextView recipientEmpty,recipientDetail;
@@ -122,7 +128,7 @@ public final class MainActivity extends Activity {
     }
     private void completeSetup(){requesting=false;if(realReady()){demo=false;showInbox();registerObserver();handleIntent(getIntent());if(Build.VERSION.SDK_INT>=33&&!notificationAsked&&checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED){notificationAsked=true;requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},ASK_NOTIFICATIONS);}}else showSetup();}
     @Override public void onActivityResult(int req,int result,Intent data){super.onActivityResult(req,result,data);if(req==ASK_ROLE){requesting=false;if(result==RESULT_OK&&SmsStore.role(this))requestSms();else showSetup();}else if(req==PICK_CONTACT&&result==RESULT_OK&&data!=null&&data.getData()!=null&&recipient!=null){try(Cursor c=getContentResolver().query(data.getData(),new String[]{ContactsContract.CommonDataKinds.Phone.NUMBER},null,null,null)){if(c!=null&&c.moveToFirst())recipient.setText(c.getString(0));}catch(RuntimeException ex){warn("Couldn't read the selected contact. Enter the number instead.");}}}
-    @Override public void onRequestPermissionsResult(int req,String[] p,int[] g){super.onRequestPermissionsResult(req,p,g);if(req==ASK_SMS)completeSetup();else if(req==ASK_CONTACTS){contactsDirty=true;contactCache=null;registerContactObserver();invalidateInbox();if("compose".equals(screen)){renderRecipientContacts();loadContacts();}else showInbox();}}
+    @Override public void onRequestPermissionsResult(int req,String[] p,int[] g){super.onRequestPermissionsResult(req,p,g);if(req==ASK_SMS)completeSetup();else if(req==ASK_CONTACTS){contactsDirty=true;contactCache=null;registerContactObserver();invalidateInbox();if("compose".equals(screen)){renderRecipientContacts();loadContacts();}else{showInbox();if(searchContacts())loadContacts();}}}
     private void header(LinearLayout page,String title,String sub,boolean back,Runnable menuAction){
         LinearLayout h=row();h.setPadding(dp(14),dp(12),dp(14),dp(6));if(back)addIcon(h,icon(R.drawable.ic_back,"Back",this::back));
         LinearLayout label=col();TextView t=text(title,back?21:29,INK,true);t.setSingleLine();t.setEllipsize(TextUtils.TruncateAt.END);label.addView(t);if(sub!=null){TextView s=text(sub,12,MUTED,false);s.setSingleLine();label.addView(s);}weight(h,label);
@@ -135,23 +141,30 @@ public final class MainActivity extends Activity {
         if(!demo){int mms=getSharedPreferences("settings",MODE_PRIVATE).getInt("mmsPending",0);if(mms>0)banner(page,"Unsupported MMS received. Switch to your previous messaging app.");}
         LinearLayout searchRow=row();searchRow.setPadding(dp(12),0,dp(12),0);searchRow.setBackground(fill(0xffeeeeee,0,13));
         ImageView search=new ImageView(this);search.setImageResource(R.drawable.ic_search);search.setColorFilter(MUTED);searchRow.addView(search,new LinearLayout.LayoutParams(dp(24),dp(24)));
-        EditText q=new EditText(this);q.setSingleLine();q.setTextSize(15);q.setHint("Search messages");q.setPadding(dp(10),0,dp(8),0);q.setBackgroundColor(android.graphics.Color.TRANSPARENT);q.setText(query);weight(searchRow,q);
+        EditText q=new EditText(this);q.setSingleLine();q.setTextSize(15);q.setHint("Search contacts or messages");q.setPadding(dp(10),0,dp(8),0);q.setBackgroundColor(android.graphics.Color.TRANSPARENT);q.setText(query);weight(searchRow,q);ImageButton clear=icon(R.drawable.ic_x,"Clear search",()->q.setText(""));searchRow.addView(clear,new LinearLayout.LayoutParams(dp(36),dp(36)));
         LinearLayout.LayoutParams sp=new LinearLayout.LayoutParams(-1,dp(48));sp.setMargins(dp(20),dp(5),dp(20),dp(12));page.addView(searchRow,sp);
-        LinearLayout tabs=row();tabs.setPadding(dp(20),0,dp(20),dp(10));Button all=button("All",!unreadOnly,()->{unreadOnly=false;resetInboxPosition();showInbox();}),unread=button("Unread",unreadOnly,()->{unreadOnly=true;resetInboxPosition();showInbox();});tabs.addView(all,new LinearLayout.LayoutParams(dp(76),dp(38)));LinearLayout.LayoutParams up=new LinearLayout.LayoutParams(dp(100),dp(38));up.leftMargin=dp(8);tabs.addView(unread,up);page.addView(tabs);
+        LinearLayout tabs=row();tabs.setPadding(dp(20),0,dp(20),dp(10));Button all=button("All",!unreadOnly,()->{unreadOnly=false;resetInboxPosition();showInbox();}),unread=button("Unread",unreadOnly,()->{unreadOnly=true;resetInboxPosition();showInbox();});tabs.addView(all,new LinearLayout.LayoutParams(dp(76),dp(38)));LinearLayout.LayoutParams up=new LinearLayout.LayoutParams(dp(100),dp(38));up.leftMargin=dp(8);tabs.addView(unread,up);page.addView(tabs);inboxTabs=tabs;
+        scopeBar=row();scopeBar.setPadding(dp(20),0,dp(20),dp(10));TextView scopeLabel=text("Search in",14,MUTED,false);weight(scopeBar,scopeLabel);
+        scopeButton=button(contactFirst?"Contacts ▾":"Messages ▾",false,this::scopeMenu);scopeButton.setTextSize(14);scopeBar.addView(scopeButton,new LinearLayout.LayoutParams(dp(142),dp(38)));page.addView(scopeBar);
         FrameLayout content=new FrameLayout(this);page.addView(content,new LinearLayout.LayoutParams(-1,0,1));
-        inboxView=new ListView(this);inboxView.setDivider(new android.graphics.drawable.ColorDrawable(LINE));inboxView.setDividerHeight(dp(1));inboxView.setClipToPadding(false);inboxView.setPadding(0,0,0,dp(82));inboxView.setCacheColorHint(BG);
-        inboxView.setBackgroundColor(BG);content.addView(inboxView,new FrameLayout.LayoutParams(-1,-1));
-        inboxEmpty=empty("Loading conversations…");content.addView(inboxEmpty,new FrameLayout.LayoutParams(-1,-2,Gravity.TOP));
+        inboxLayer=new FrameLayout(this);content.addView(inboxLayer,new FrameLayout.LayoutParams(-1,-1));inboxView=new ListView(this);inboxView.setDivider(new android.graphics.drawable.ColorDrawable(LINE));inboxView.setDividerHeight(dp(1));inboxView.setClipToPadding(false);inboxView.setPadding(0,0,0,dp(82));inboxView.setCacheColorHint(BG);
+        inboxView.setBackgroundColor(BG);inboxLayer.addView(inboxView,new FrameLayout.LayoutParams(-1,-1));
+        inboxEmpty=empty("Loading conversations…");inboxLayer.addView(inboxEmpty,new FrameLayout.LayoutParams(-1,-2,Gravity.TOP));
         inboxAdapter=new InboxAdapter();inboxView.setAdapter(inboxAdapter);inboxView.setEmptyView(inboxEmpty);
         inboxView.setOnItemClickListener((parent,v,pos,id)->{SmsStore.ThreadRow r=inboxAdapter.getItem(pos);captureInboxPosition();hideKeyboard();openThread(r.id,r.address,r.name);});
+        contactLayer=new FrameLayout(this);content.addView(contactLayer,new FrameLayout.LayoutParams(-1,-1));
+        contactView=new ListView(this);contactView.setDivider(new android.graphics.drawable.ColorDrawable(LINE));contactView.setDividerHeight(dp(1));contactView.setPadding(0,0,0,dp(82));contactView.setClipToPadding(false);contactView.setCacheColorHint(BG);
+        contactLayer.addView(contactView,new FrameLayout.LayoutParams(-1,-1));contactEmpty=empty("Loading contacts…");contactLayer.addView(contactEmpty,new FrameLayout.LayoutParams(-1,-2,Gravity.TOP));
+        contactAdapter=new ContactAdapter();contactView.setAdapter(contactAdapter);contactView.setEmptyView(contactEmpty);
+        contactView.setOnItemClickListener((parent,v,pos,id)->selectContact(contactAdapter.getItem(pos)));
         Button compose=button("New message",true,()->{captureInboxPosition();hideKeyboard();showCompose("", "");});compose.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_compose,0,0,0);compose.setCompoundDrawableTintList(android.content.res.ColorStateList.valueOf(WHITE));compose.setCompoundDrawablePadding(dp(8));compose.setPadding(dp(19),0,dp(19),0);
         FrameLayout.LayoutParams fp=new FrameLayout.LayoutParams(-2,dp(54),Gravity.BOTTOM|Gravity.END);fp.setMargins(0,0,dp(20),dp(20));content.addView(compose,fp);compose.setElevation(dp(5));
-        q.addTextChangedListener(new TextWatcher(){public void beforeTextChanged(CharSequence s,int st,int count,int after){}public void onTextChanged(CharSequence s,int st,int before,int count){query=s.toString();resetInboxPosition();renderCached(false);}public void afterTextChanged(Editable e){}});
-        page.setFocusableInTouchMode(true);page.requestFocus();loadInbox();registerObserver();
+        q.addTextChangedListener(new TextWatcher(){public void beforeTextChanged(CharSequence s,int st,int count,int after){}public void onTextChanged(CharSequence s,int st,int before,int count){boolean wasEmpty=query.trim().isEmpty();query=s.toString();if(query.trim().isEmpty()||wasEmpty)contactFirst=true;resetInboxPosition();updateSearchViews();renderCached(false);if(searchContacts()&&contactView!=null)contactView.setSelection(0);}public void afterTextChanged(Editable e){}});
+        page.setFocusableInTouchMode(true);page.requestFocus();updateSearchViews();loadInbox();registerObserver();
     }
     private void resetInboxPosition(){anchorThread=-1;anchorPosition=0;anchorTop=0;}
     private void captureInboxPosition(){
-        if(inboxView==null||inboxAdapter==null||inboxAdapter.getCount()==0)return;
+        if(searchContacts()||inboxView==null||inboxAdapter==null||inboxAdapter.getCount()==0)return;
         anchorPosition=inboxView.getFirstVisiblePosition();
         View first=inboxView.getChildAt(0);anchorTop=first==null?0:first.getTop();
         if(anchorPosition>=0&&anchorPosition<inboxAdapter.getCount())anchorThread=inboxAdapter.getItem(anchorPosition).id;
@@ -164,8 +177,10 @@ public final class MainActivity extends Activity {
     }
     private void renderCached(boolean preserve){
         if(!"inbox".equals(screen)||inboxAdapter==null)return;
-        if(demo){renderInbox(demoInbox(query,unreadOnly),preserve);return;}
-        if(inboxCache!=null)renderInbox(SmsStore.filter(inboxCache,query,unreadOnly),preserve);
+        if(searchContacts()){renderContacts();loadContacts();return;}
+        boolean unread=query.trim().isEmpty()&&unreadOnly;
+        if(demo){renderInbox(demoInbox(query,unread),preserve);return;}
+        if(inboxCache!=null)renderInbox(SmsStore.filter(inboxCache,query,unread),preserve);
         else inboxEmpty.setText("Loading conversations…");
     }
     private void loadInbox(){
@@ -191,18 +206,31 @@ public final class MainActivity extends Activity {
     }
     private TextView empty(String s){TextView t=text(s,15,MUTED,false);t.setGravity(Gravity.CENTER);t.setPadding(dp(20),dp(44),dp(20),dp(24));return t;}
     private boolean contactPermission(){return checkSelfPermission(Manifest.permission.READ_CONTACTS)==PackageManager.PERMISSION_GRANTED;}
-    private boolean needsContacts(){return "compose".equals(screen)&&recipientBrowsing;}
-    private void renderContactResults(){if(needsContacts())renderRecipientContacts();}
+    private boolean searchContacts(){return "inbox".equals(screen)&&!query.trim().isEmpty()&&contactFirst;}
+    private boolean needsContacts(){return searchContacts()||("compose".equals(screen)&&recipientBrowsing);}
+    private void renderContactResults(){if(searchContacts())renderContacts();else if("compose".equals(screen))renderRecipientContacts();}
+    private void updateSearchViews(){if(inboxTabs==null||scopeBar==null)return;boolean searching=!query.trim().isEmpty();inboxTabs.setVisibility(searching?View.GONE:View.VISIBLE);scopeBar.setVisibility(searching?View.VISIBLE:View.GONE);
+        scopeButton.setText(contactFirst?"Contacts ▾":"Messages ▾");contactLayer.setVisibility(searchContacts()?View.VISIBLE:View.GONE);inboxLayer.setVisibility(searchContacts()?View.GONE:View.VISIBLE);}
+    private void scopeMenu(){new AlertDialog.Builder(this).setTitle("Search in").setSingleChoiceItems(new String[]{"Contacts","Messages"},contactFirst?0:1,(d,i)->{contactFirst=i==0;d.dismiss();resetInboxPosition();updateSearchViews();renderCached(false);}).setNegativeButton("Cancel",null).show();}
     private List<ContactSearch.Person> demoContacts(){List<ContactSearch.Person> a=new ArrayList<>();for(SmsStore.ThreadRow r:demoInbox("",false)){if(SmsLogic.recipient(r.address)==null)continue;ContactSearch.Person p=new ContactSearch.Person(r.id,r.name);p.add(new ContactSearch.NumberOption(r.address,"Mobile",r.address));a.add(p);}ContactSearch.Person w=new ContactSearch.Person(900,"Alex Wong");w.add(new ContactSearch.NumberOption("0400000111","Mobile","0400000111"));w.add(new ContactSearch.NumberOption("0400000112","Work","0400000112"));a.add(w);ContactSearch.Person m=new ContactSearch.Person(901,"Alex Morgan");m.add(new ContactSearch.NumberOption("0400000113","Mobile","0400000113"));a.add(m);a.sort(Comparator.comparing(p->p.name.toLowerCase(Locale.ROOT)));return a;}
     private void loadContacts(){if(demo||destroyed||contactsLoading||!contactPermission()||!needsContacts()||(!contactsDirty&&contactCache!=null))return;contactsLoading=true;contactsDirty=false;contactsError="";
         contactIO.execute(()->{List<ContactSearch.Person> rows=null;try{rows=SmsStore.phoneContacts(this);}catch(RuntimeException ignored){}final List<ContactSearch.Person> result=rows;
             main.post(()->{contactsLoading=false;if(destroyed)return;if(!contactPermission()){contactCache=null;contactsDirty=true;}else if(result!=null){contactCache=result;contactsError="";}else{contactsError="Couldn't read contacts. Try again.";contactsDirty=true;}
                 if(needsContacts())renderContactResults();if(result!=null&&contactsDirty&&needsContacts())loadContacts();});});}
+    private void renderContacts(){if(!searchContacts()||contactAdapter==null)return;if(!demo&&!contactPermission()){contactCache=null;contactAdapter.replace(Collections.emptyList());contactEmpty.setText("Allow contact access to search people. Tap here to enable.");contactEmpty.setOnClickListener(v->requestPermissions(new String[]{Manifest.permission.READ_CONTACTS},ASK_CONTACTS));return;}
+        contactEmpty.setOnClickListener(null);List<ContactSearch.Person> people=demo?demoContacts():contactCache;
+        if(people==null){contactAdapter.replace(Collections.emptyList());contactEmpty.setText(contactsError.isEmpty()?"Loading contacts…":contactsError);if(!contactsError.isEmpty())contactEmpty.setOnClickListener(v->{contactsDirty=true;loadContacts();});return;}
+        contactAdapter.replace(ContactSearch.filter(people,query));contactEmpty.setText("No matching phone contacts");}
     private void selectContact(ContactSearch.Person p){if(p.numbers.isEmpty())return;
         if(p.numbers.size()==1){selectNumber(p,p.numbers.get(0));return;}
         String[] options=new String[p.numbers.size()];for(int i=0;i<options.length;i++){ContactSearch.NumberOption n=p.numbers.get(i);options[i]=n.label+" · "+n.number;}
         new AlertDialog.Builder(this).setTitle("Message "+p.name).setItems(options,(d,i)->selectNumber(p,p.numbers.get(i))).setNegativeButton("Cancel",null).show();}
-    private void selectNumber(ContactSearch.Person p,ContactSearch.NumberOption n){if("compose".equals(screen))setRecipient(p.name,n.number);}
+    private void selectNumber(ContactSearch.Person p,ContactSearch.NumberOption n){if("compose".equals(screen)){setRecipient(p.name,n.number);return;}if("inbox".equals(screen))openContactNumber(p,n);}
+    private void openContactNumber(ContactSearch.Person p,ContactSearch.NumberOption number){hideKeyboard();
+        if(demo){for(SmsStore.ThreadRow r:demoInbox("",false))if(r.address.equals(number.number)){openThread(r.id,r.address,r.name);return;}showCompose(number.number,"",p.name);return;}
+        if(!realReady()||!contactPermission())return;final List<SmsStore.ThreadRow> snapshot=inboxCache==null?Collections.emptyList():new ArrayList<>(inboxCache);
+        io.execute(()->{SmsStore.ThreadRow existing=SmsStore.findConversation(this,snapshot,number.number);
+            SmsStore.ThreadRow match=existing;main.post(()->{if(destroyed||!"inbox".equals(screen)||!realReady()||!contactPermission())return;if(match!=null)openThread(match.id,match.address,p.name);else showCompose(number.number,"",p.name);});});}
     private final class ContactAdapter extends BaseAdapter{
         private List<ContactSearch.Person> rows=Collections.emptyList();
         void replace(List<ContactSearch.Person> fresh){rows=fresh;notifyDataSetChanged();}
