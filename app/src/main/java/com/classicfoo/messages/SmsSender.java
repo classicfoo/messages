@@ -48,7 +48,7 @@ final class SmsSender {
         if(!"sending".equals(SmsLogic.result(done.size(),total,failed))){
             try{SmsStore.markSent(c,ContentUris.withAppendedId(SmsStore.SMS,id),!failed);}catch(RuntimeException ignored){}
             p.edit().remove(id+".total").remove(id+".done").remove(id+".failed").apply();
-            if(failed)Alerts.failure(c,id);
+            if(failed)Alerts.failure(c,id);else BackupSync.schedule(c);
         }else p.edit().putStringSet(id+".done",done).putBoolean(id+".failed",failed).apply();
     }
 }
