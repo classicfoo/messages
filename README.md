@@ -12,3 +12,6 @@ A native, monochrome Android SMS app based on Michael's Familiar UI prototype. I
 5. Do not rely on this test build for important messages until actual hardware tests pass.
 
 GitHub Actions builds signed APKs; no local Android SDK needed. UI icons use Lucide (license bundled).
+
+## Contact-first search
+Type a name or phone number to search all Android phone contacts, even without an existing SMS thread. The Search in control switches to historical message search. Contacts are indexed in memory on an independent worker; selecting a contact with multiple numbers prompts for a number. Opening a new recipient only prepares a draft and does not send SMS. The unfiltered inbox and unread filter are unchanged.

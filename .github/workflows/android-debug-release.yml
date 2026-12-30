@@ -66,7 +66,7 @@ jobs:
       - name: Verify SMS state handling
         run: |
           mkdir -p "$RUNNER_TEMP/sms-tests"
-          javac -d "$RUNNER_TEMP/sms-tests" app/src/main/java/com/classicfoo/messages/SmsLogic.java tests/SmsLogicTest.java
+          javac -d "$RUNNER_TEMP/sms-tests" app/src/main/java/com/classicfoo/messages/SmsLogic.java app/src/main/java/com/classicfoo/messages/ContactSearch.java tests/SmsLogicTest.java
           java -cp "$RUNNER_TEMP/sms-tests" com.classicfoo.messages.SmsLogicTest
 
       - name: Build debug APK

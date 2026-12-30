@@ -46,6 +46,43 @@ final class SmsStore {
     private static String international(String value,String country){
         try{return PhoneNumberUtils.formatNumberToE164(value,country);}catch(RuntimeException ignored){return null;}
     }
+    static String phoneKey(Context c,String value){
+        String valid=SmsLogic.recipient(value);if(valid==null)return "";
+        String e164=international(valid,country(c));return e164!=null?e164:PhoneNumberUtils.normalizeNumber(valid);
+    }
+    static ThreadRow findConversation(Context c,List<ThreadRow> rows,String number) {
+        String country=country(c),valid=SmsLogic.recipient(number);if(valid==null)return null;
+        String normalized=PhoneNumberUtils.normalizeNumber(valid),e164=international(valid,country);
+        for(ThreadRow row:rows){
+            if(SmsLogic.recipient(row.address)==null)continue;
+            if(normalized.equals(PhoneNumberUtils.normalizeNumber(row.address)))return row;
+            if(e164!=null&&e164.equals(international(row.address,country)))return row;
+        }
+        // A stale or not-yet-loaded inbox must not create a new Android thread merely
+        // because a contact was selected. Check exact known representations read-only.
+        String intl=e164==null?valid:e164;
+        try(Cursor cursor=c.getContentResolver().query(SMS,PROJECTION,"type != ? AND address IN (?,?,?)",new String[]{"3",number,normalized,intl},"date DESC, _id DESC")){
+            if(cursor!=null&&cursor.moveToFirst()){Msg m=row(cursor);return new ThreadRow(m,contact(c,m.address));}
+        }catch(RuntimeException ignored){}
+        return null;
+    }
+    static List<ContactSearch.Person> phoneContacts(Context c){
+        if(c.checkSelfPermission(Manifest.permission.READ_CONTACTS)!=PackageManager.PERMISSION_GRANTED)return Collections.emptyList();
+        String[] cols={ContactsContract.CommonDataKinds.Phone.CONTACT_ID,ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,ContactsContract.CommonDataKinds.Phone.NUMBER,ContactsContract.CommonDataKinds.Phone.TYPE,ContactsContract.CommonDataKinds.Phone.LABEL,ContactsContract.CommonDataKinds.Phone.NORMALIZED_NUMBER};
+        Map<Long,ContactSearch.Person> contacts=new LinkedHashMap<>();String country=country(c);
+        try(Cursor cursor=c.getContentResolver().query(ContactsContract.CommonDataKinds.Phone.CONTENT_URI,cols,null,null,ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME+" COLLATE LOCALIZED ASC")){
+            if(cursor==null)throw new IllegalStateException("Contacts unavailable");
+            while(cursor.moveToNext()){
+                long id=cursor.getLong(0);String name=cursor.getString(1),number=cursor.getString(2);
+                if(SmsLogic.recipient(number)==null)continue;
+                String key=international(number,country);if(key==null)key=cursor.getString(5);if(key==null||key.isEmpty())key=PhoneNumberUtils.normalizeNumber(number);
+                String label=ContactsContract.CommonDataKinds.Phone.getTypeLabel(c.getResources(),cursor.getInt(3),cursor.getString(4)).toString();
+                ContactSearch.Person p=contacts.get(id);if(p==null){p=new ContactSearch.Person(id,name==null||name.trim().isEmpty()?number:name);contacts.put(id,p);}
+                p.add(new ContactSearch.NumberOption(number,label,key));
+            }
+        }
+        return new ArrayList<>(contacts.values());
+    }
     private static Map<String,String> contactIndex(Context c,String country){
         Map<String,String> index=new HashMap<>();
         if(c.checkSelfPermission(Manifest.permission.READ_CONTACTS)!=PackageManager.PERMISSION_GRANTED)return index;
