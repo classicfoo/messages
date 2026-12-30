@@ -107,7 +107,7 @@ public final class MainActivity extends Activity {
         screen="setup";demo=false;inboxCache=null;contactCache=null;contactsDirty=true;inboxDirty=true;resetInboxPosition();LinearLayout page=base();
         ScrollView scroll=new ScrollView(this);page.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));LinearLayout c=col();c.setPadding(dp(24),dp(26),dp(24),dp(26));scroll.addView(c);
         TextView title=text("Messages",34,INK,true);c.addView(title);space(c,6);c.addView(text("Simple, local SMS",19,MUTED,false));space(c,24);
-        c.addView(text("SMS test version",20,INK,true));space(c,8);c.addView(text("Send and receive standard texts using your existing Android SMS database. Optional encrypted server backup is off by default.",16,INK,false));space(c,16);
+        c.addView(text("SMS test version",20,INK,true));space(c,8);c.addView(text("Send and receive standard texts using your existing Android SMS database. No uploads or account required.",16,INK,false));space(c,16);
         TextView warning=text("Important: MMS picture/group messages and RCS are not supported. Do not use this as your only messaging app until you have tested SMS on your phone. You can switch back to your previous messaging app in Android settings.",14,INK,false);warning.setPadding(dp(14),dp(14),dp(14),dp(14));warning.setBackground(fill(0xffeeeeee,LINE,12));c.addView(warning);
         space(c,22);
         c.addView(button(SmsStore.role(this)?"Grant SMS access":"Set as default SMS app",true,this::askRole),new LinearLayout.LayoutParams(-1,dp(54)));
@@ -284,16 +284,37 @@ public final class MainActivity extends Activity {
     }
     private String shortDate(long ms){ZonedDateTime dt=Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault());LocalDate now=LocalDate.now();if(dt.toLocalDate().equals(now))return dt.format(DateTimeFormatter.ofPattern("h:mm a",Locale.getDefault())).toLowerCase(Locale.getDefault());if(dt.toLocalDate().equals(now.minusDays(1)))return "Yesterday";return dt.format(DateTimeFormatter.ofPattern("d MMM",Locale.getDefault()));}
     private String fullDate(long ms){return Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("EEE, d MMM · h:mm a",Locale.getDefault()));}
+    private void showSmsCount(){
+        io.execute(()->{
+            String result;
+            try(android.database.Cursor cursor=getContentResolver().query(
+                    android.provider.Telephony.Sms.CONTENT_URI,new String[]{"_id","type"},
+                    "type IN (1,2)",null,null)){
+                if(cursor==null)throw new IllegalStateException();
+                int received=0,sent=0;
+                while(cursor.moveToNext()){
+                    if(cursor.getInt(1)==1)received++;else sent++;
+                }
+                result=String.format("%,d total\n%,d received\n%,d sent",received+sent,received,sent);
+            }catch(RuntimeException e){result="Unable to read the SMS database.";}
+            String message=result;
+            main.post(()->{
+                if(!isFinishing()&&!isDestroyed()&&!demo)
+                    new AlertDialog.Builder(this).setTitle("SMS count").setMessage(message)
+                        .setPositiveButton("Close",null).show();
+            });
+        });
+    }
     private void inboxMenu(){
         ArrayList<String> options=new ArrayList<>(Arrays.asList("Mark all as read","Allow contact names","Android notification settings","Default messaging app settings"));
-        if(demo)options.add("Exit sample mode");else options.add("SMS count and backup");
+        if(demo)options.add("Exit sample mode");else options.add("SMS count");
         new AlertDialog.Builder(this).setItems(options.toArray(new String[0]),(d,w)->{
             switch(w){
                 case 0: if(demo){for(ArrayList<SmsStore.Msg> ms:demoMessages.values())for(SmsStore.Msg m:ms)m.unread=false;loadInbox();}else io.execute(()->{try{SmsStore.markAllRead(this);}catch(RuntimeException ignored){}main.post(()->{if(inboxCache!=null)for(SmsStore.ThreadRow r:inboxCache)r.unread=false;invalidateInbox();renderCached(true);});});break;
                 case 1: if(demo)warn("Contact access is not used in sample mode.");else if(checkSelfPermission(Manifest.permission.READ_CONTACTS)==PackageManager.PERMISSION_GRANTED)warn("Contact names are enabled.");else requestPermissions(new String[]{Manifest.permission.READ_CONTACTS},ASK_CONTACTS);break;
                 case 2: startActivity(new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE,getPackageName()));break;
                 case 3: startActivity(new Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS));break;
-                case 4: if(demo){demo=false;showSetup();}else Archive.show(this,io);break;
+                case 4: if(demo){demo=false;showSetup();}else showSmsCount();break;
             }
         }).show();
     }
