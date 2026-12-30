@@ -35,6 +35,34 @@ class Test(unittest.TestCase):
         rid="b"*64;row=m.encrypt(rid,{"to":"+61000000000","body":"fixture only"},self.key.public_key())
         key=self.key.decrypt(base64.b64decode(row[1]),padding.OAEP(mgf=padding.MGF1(hashes.SHA1()),algorithm=hashes.SHA256(),label=None))
         self.assertEqual(json.loads(AESGCM(key).decrypt(base64.b64decode(row[2]),base64.b64decode(row[3]),rid.encode()))["body"],"fixture only")
+    def test_voice_cli_signed_single_use(self):
+        import subprocess,sys,os
+        signer=rsa.generate_private_key(public_exponent=65537,key_size=2048)
+        keyfile=m.DATA/"fixture-sign.pem"
+        keyfile.write_bytes(signer.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption()))
+        phone=rsa.generate_private_key(public_exponent=65537,key_size=2048)
+        pub=base64.b64encode(phone.public_key().public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo)).decode()
+        with m.db() as c:
+            m.setv(c,"pair_hash",m.digest("fixture-code"));m.setv(c,"pair_until",m.now()+900)
+            self.assertTrue(m.pair(c,{"mode":"drafts-v1","code":"fixture-code","device":"11111111-2222-3333-4444-555555555555","publicKey":pub}))
+        env=dict(os.environ,SMS_BACKUP_DATA=str(m.DATA),SMS_VOICE_SIGNING=str(keyfile))
+        def queue(payload):
+            return subprocess.run([sys.executable,m.__file__,"voice-send"],input=json.dumps(payload),text=True,capture_output=True,env=env)
+        payload={"to":"+61400000000","body":"synthetic fixture","confirmed":True}
+        self.assertNotEqual(queue(dict(payload,confirmed=False)).returncode,0)
+        self.assertNotEqual(queue(dict(payload,to="1900")).returncode,0)
+        self.assertEqual(queue(payload).returncode,0)
+        self.assertNotEqual(queue(payload).returncode,0)
+        with m.db() as c:
+            rid,w,n,ct=c.execute("SELECT id,wrapped,nonce,cipher FROM drafts").fetchone()
+            self.assertEqual(c.execute("SELECT count(*) FROM records").fetchone()[0],0)
+        key=phone.decrypt(base64.b64decode(w),padding.OAEP(mgf=padding.MGF1(hashes.SHA1()),algorithm=hashes.SHA256(),label=None))
+        outer=json.loads(AESGCM(key).decrypt(base64.b64decode(n),base64.b64decode(ct),rid.encode()))
+        raw=base64.b64decode(outer["voiceCommand"]);sig=base64.b64decode(outer["signature"])
+        signer.public_key().verify(sig,raw,padding.PKCS1v15(),hashes.SHA256())
+        command=json.loads(raw)
+        self.assertEqual(command["id"],rid);self.assertEqual(command["body"],payload["body"]);self.assertEqual(command["to"],payload["to"])
+        self.assertTrue(m.now()<command["expires"]<=m.now()+300)
     def test_reject_plaintext(self):
         with self.assertRaises(ValueError):m.envelope({"id":"a"*64,"body":"fixture"})
 

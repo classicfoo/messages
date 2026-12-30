@@ -10,6 +10,7 @@ import java.net.*;
 import javax.net.ssl.HttpsURLConnection;
 import java.nio.charset.StandardCharsets;
 import java.security.*;
+import java.security.spec.X509EncodedKeySpec;
 import javax.crypto.*;
 import javax.crypto.spec.GCMParameterSpec;
 import java.util.*;
@@ -23,6 +24,57 @@ final class BackupSync {
     static SharedPreferences prefs(Context c){return c.getSharedPreferences("private_drafts_v1",Context.MODE_PRIVATE);}
     static boolean enabled(Context c){return prefs(c).getBoolean("enabled",false);}
     static boolean paired(Context c){return prefs(c).contains("token");}
+    static boolean voiceEnabled(Context c){return enabled(c)&&prefs(c).getBoolean("voice_enabled",false);}
+    static Set<String> voiceNumbers(Context c){return new HashSet<>(prefs(c).getStringSet("voice_numbers",Collections.emptySet()));}
+    static synchronized void setVoice(Context c,Set<String> numbers,boolean enabled){
+        prefs(c).edit().putStringSet("voice_numbers",new HashSet<>(numbers)).putBoolean("voice_enabled",enabled).commit();
+    }
+    static String mobile(String input){
+        String n=input.trim().replaceAll("[ ()-]","");
+        if(n.matches("04[0-9]{8}"))n="+61"+n.substring(1);
+        return n.matches("\\+614[0-9]{8}")?n:null;
+    }
+    static JSONObject clearDraft(Context c,JSONObject row)throws Exception{
+        String id=row.getString("id");
+        JSONObject clear=BackupCrypto.decrypt(row,draftPrivate());
+        if(!clear.has("voiceCommand"))return clear.put("id",id);
+        byte[] raw=BackupCrypto.un64(clear.getString("voiceCommand"));
+        byte[] pub;
+        try(InputStream in=c.getResources().openRawResource(R.raw.voice_signing_public)){
+            ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] buf=new byte[1024];int n;
+            while((n=in.read(buf))!=-1)out.write(buf,0,n);pub=out.toByteArray();
+        }
+        Signature signature=Signature.getInstance("SHA256withRSA");
+        signature.initVerify(KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(pub)));
+        signature.update(raw);
+        if(!signature.verify(BackupCrypto.un64(clear.getString("signature"))))throw new IOException("Invalid voice signature");
+        JSONObject command=new JSONObject(new String(raw,StandardCharsets.UTF_8));
+        long expires=command.getLong("expires"), now=System.currentTimeMillis()/1000;
+        String to=command.getString("to"),body=command.getString("body");
+        if(!id.equals(command.getString("id"))||!"voice-send-v1".equals(command.getString("mode"))||
+            expires<=now||expires>now+300||!to.equals(mobile(to))||body.isEmpty()||body.length()>1000)throw new IOException("Invalid voice command");
+        return command;
+    }
+    private static synchronized boolean reserveVoice(Context c,JSONObject command)throws Exception{
+        String id=command.getString("id"),to=command.getString("to");
+        long now=System.currentTimeMillis();
+        SharedPreferences p=prefs(c);
+        if(!voiceEnabled(c)||!voiceNumbers(c).contains(to)||alreadyAttempted(c,id)||command.getLong("expires")<=now/1000)return false;
+        // At most three explicitly confirmed voice sends per rolling hour.
+        ArrayList<Long> recent=new ArrayList<>();
+        for(String v:p.getStringSet("voice_recent",Collections.emptySet()))try{long t=Long.parseLong(v);if(t>now-3600000)recent.add(t);}catch(NumberFormatException ignored){}
+        if(recent.size()>=3)return false;
+        Set<String> times=new HashSet<>();for(long t:recent)times.add(Long.toString(t));times.add(Long.toString(now));
+        return p.edit().putBoolean("draft_"+id,true).putString("receipt_"+id,"attempted").putStringSet("voice_recent",times).commit();
+    }
+    private static void processVoice(Context c,JSONObject command)throws Exception{
+        String id=command.getString("id");
+        if(alreadyAttempted(c,id)||!SmsStore.ready(c))return;
+        if(!reserveVoice(c,command))return; // stays available for explicit on-phone review
+        // No background sends unless a valid signed command, local allowlist, opt-in and fresh expiry all pass.
+        String err=SmsSender.send(c,command.getString("to"),command.getString("body"),id);
+        if(err!=null)recordReceipt(c,id,"failed");
+    }
     static KeyStore keystore()throws Exception{KeyStore k=KeyStore.getInstance("AndroidKeyStore");k.load(null);return k;}
     private static javax.crypto.SecretKey tokenKey()throws Exception{
         KeyStore k=keystore();
@@ -82,6 +134,7 @@ final class BackupSync {
             .put("mode","drafts-v1").put("publicKey",BackupCrypto.b64(draftPublic().getEncoded())),null);
         String token=result.getString("token");if(token.length()<40)throw new IOException("Invalid response");
         saveToken(c,token);
+        setVoice(c,Collections.emptySet(),false);
     }
     static void enable(Context c){prefs(c).edit().putBoolean("enabled",true).commit();schedule(c);}
     static void pause(Context c){
@@ -106,11 +159,14 @@ final class BackupSync {
             JSONArray pending=drafts(c);
             boolean unseen=false;
             for(int i=0;i<pending.length();i++){
-                String id=pending.getJSONObject(i).getString("id");
+                JSONObject row=pending.getJSONObject(i);String id=row.getString("id");
+                try{JSONObject command=clearDraft(c,row);if("voice-send-v1".equals(command.optString("mode")))processVoice(c,command);}catch(Exception ignored){}
+
                 if(!alreadyAttempted(c,id)&&!prefs(c).getBoolean("noticed_"+id,false)){
                     unseen=true;prefs(c).edit().putBoolean("noticed_"+id,true).apply();
                 }
             }
+            flushReceipts(c);
             if(unseen)Alerts.show(c,319,"Draft ready for review","Open Messages and choose Review VPS drafts.",null);
         }finally{BUSY.set(false);}
     }

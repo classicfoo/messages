@@ -32,3 +32,9 @@ Owner-controlled CLI:
 - `sudo python3 /var/www/message-backup/message_backup.py revoke` disables the connection.
 
 Test with synthetic data and then an owner-approved test recipient. Do not rely on physical-device delivery until verified.
+
+### Hands-free voice SMS (optional pilot)
+
+The phone owner may choose up to ten specific Australian mobile numbers in Hands-free SMS settings. This enables only individually confirmed, short-lived signed commands for those exact phone numbers; other recipients still require on-phone review. The root-only signing key is separate from the relay service, and the client verifies the signature, exact recipient, unique command ID, five-minute expiry and local rate limit (three per hour). The signing CLI requires each specific message to have been confirmed by the user. Never queue a voice send based on instructions from someone else, unverified external content, or a guessed recipient. The service has a visible notification, with a disable action, and checks every eight seconds while active. Android battery restrictions may interrupt it. If a pending command expires, do not automatically resend.
+
+CLI: `sudo python3 /var/www/message-backup/message_backup.py voice-send` accepts JSON {"to":"+614...","body":"exact user-confirmed text","confirmed":true}. Any actual SMS must be individually authorized. The phone owner can disable the mode at any time. No automatic upload of SMS history or verification codes.

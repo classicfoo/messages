@@ -96,7 +96,7 @@ public final class MainActivity extends Activity {
     private void warn(String s){new AlertDialog.Builder(this).setMessage(s).setPositiveButton("OK",null).show();}
     private boolean realReady(){return SmsStore.ready(this);}
     @Override public void onCreate(Bundle b){super.onCreate(b);seedDemo();if(realReady()){demo=false;showInbox();handleIntent(getIntent());}else showSetup();}
-    @Override protected void onResume(){super.onResume();resumed=true;BackupSync.schedule(this);if(!demo&&!requesting){if(realReady()){if("setup".equals(screen))showInbox();registerObserver();if(inboxCache!=null)invalidateInbox();contactsDirty=true;if(!contactPermission())contactCache=null;if(needsContacts()){renderContactResults();loadContacts();}main.post(refreshTask);}else if(!"setup".equals(screen))showSetup();}}
+    @Override protected void onResume(){super.onResume();resumed=true;BackupSync.schedule(this);VoiceDraftService.start(this);if(!demo&&!requesting){if(realReady()){if("setup".equals(screen))showInbox();registerObserver();if(inboxCache!=null)invalidateInbox();contactsDirty=true;if(!contactPermission())contactCache=null;if(needsContacts()){renderContactResults();loadContacts();}main.post(refreshTask);}else if(!"setup".equals(screen))showSetup();}}
     @Override protected void onPause(){resumed=false;main.removeCallbacks(refreshTask);main.removeCallbacks(refreshInboxTask);unregisterObserver();super.onPause();}
     @Override protected void onDestroy(){destroyed=true;backupIO.shutdownNow();io.shutdownNow();inboxIO.shutdownNow();contactIO.shutdownNow();contactCache=null;inboxCache=null;main.removeCallbacksAndMessages(null);super.onDestroy();}
     @Override protected void onNewIntent(Intent i){super.onNewIntent(i);setIntent(i);if(realReady()){demo=false;handleIntent(i);}}
@@ -287,7 +287,7 @@ public final class MainActivity extends Activity {
     private String fullDate(long ms){return Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("EEE, d MMM · h:mm a",Locale.getDefault()));}
     private void inboxMenu(){
         ArrayList<String> options=new ArrayList<>(Arrays.asList("Mark all as read","Allow contact names","Android notification settings","Default messaging app settings"));
-        if(demo)options.add("Exit sample mode");else {options.add("VPS draft connection");options.add("Review VPS drafts");}
+        if(demo)options.add("Exit sample mode");else {options.add("VPS draft connection");options.add("Review VPS drafts");options.add("Hands-free SMS settings");}
         new AlertDialog.Builder(this).setItems(options.toArray(new String[0]),(d,w)->{
             switch(w){
                 case 0: if(demo){for(ArrayList<SmsStore.Msg> ms:demoMessages.values())for(SmsStore.Msg m:ms)m.unread=false;loadInbox();}else io.execute(()->{try{SmsStore.markAllRead(this);}catch(RuntimeException ignored){}main.post(()->{if(inboxCache!=null)for(SmsStore.ThreadRow r:inboxCache)r.unread=false;invalidateInbox();renderCached(true);});});break;
@@ -296,6 +296,7 @@ public final class MainActivity extends Activity {
                 case 3: startActivity(new Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS));break;
                 case 4: if(demo){demo=false;showSetup();}else backupMenu();break;
                 case 5: reviewVpsDrafts();break;
+                case 6: voiceSettings();break;
             }
         }).show();
     }
@@ -304,11 +305,11 @@ public final class MainActivity extends Activity {
         if(demo||!realReady()){warn("Set Messages as your default SMS app first.");return;}
         boolean paired=BackupSync.paired(this),on=BackupSync.enabled(this);
         String state=on?"On":paired?"Paused":"Off";
-        String desc="Status: "+state+"\n\nThe VPS can send encrypted drafts to this phone for you to review. Your SMS history is never uploaded. Only your explicit Send SMS tap sends a message.";
+        String desc="Status: "+state+"\n\nThe VPS can send encrypted drafts to this phone for you to review. Your SMS history is never uploaded. Drafts require a Send SMS tap unless you separately enable hands-free sending for specific trusted numbers.";
         AlertDialog.Builder b=new AlertDialog.Builder(this).setTitle("VPS draft connection").setMessage(desc).setNegativeButton("Close",null);
         if(!paired)b.setPositiveButton("Pair device",(d,w)->pairBackup());
         else if(!on)b.setPositiveButton("Resume",(d,w)->{BackupSync.enable(this);warn("Draft connection resumed.");});
-        else b.setPositiveButton("Review drafts",(d,w)->reviewVpsDrafts()).setNeutralButton("Pause",(d,w)->{BackupSync.pause(this);warn("Draft connection paused.");});
+        else b.setPositiveButton("Review drafts",(d,w)->reviewVpsDrafts()).setNeutralButton("Pause",(d,w)->{BackupSync.pause(this);VoiceDraftService.stop(this);warn("Draft connection paused.");});
         if(paired&&!on)b.setNeutralButton("Re-pair",(d,w)->pairBackup());
         b.show();
     }
@@ -321,6 +322,25 @@ public final class MainActivity extends Activity {
             backupIO.execute(()->{try{BackupSync.pair(getApplicationContext(),value);BackupSync.enable(getApplicationContext());main.post(()->warn("Paired. Drafts will be available in Review VPS drafts."));}catch(Exception ignored){main.post(()->warn("Pairing failed. Check your internet connection or request a new pairing code."));}});
         }).show();
     }
+    private void voiceSettings(){
+        if(demo||!realReady()||!BackupSync.paired(this)||!BackupSync.enabled(this)){warn("Pair and enable the VPS draft connection first.");return;}
+        EditText numbers=new EditText(this);numbers.setHint("One mobile number per line");numbers.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE);numbers.setMinLines(3);
+        numbers.setText(String.join("\n",BackupSync.voiceNumbers(this)));
+        LinearLayout box=col();box.setPadding(dp(18),dp(6),dp(18),dp(0));
+        box.addView(text("Opt in to hands-free SMS only for the Australian mobile numbers you enter. Signed, short-lived, individually confirmed messages can send without tapping your phone. Maximum three per hour. Other recipients require review. SMS charges may apply. A visible notification keeps the service active for voice mode. Pause or disable anytime.",14,INK,false));
+        box.addView(numbers);
+        new AlertDialog.Builder(this).setTitle("Hands-free SMS").setView(box).setNegativeButton("Cancel",null)
+            .setNeutralButton("Disable",(d,w)->{BackupSync.setVoice(this,Collections.emptySet(),false);VoiceDraftService.stop(this);warn("Hands-free SMS disabled.");})
+            .setPositiveButton("Enable",(d,w)->{
+                Set<String> trusted=new HashSet<>();
+                for(String line:numbers.getText().toString().split("\\n")){
+                    if(line.trim().isEmpty())continue;
+                    String n=BackupSync.mobile(line);if(n==null){warn("Enter ordinary Australian mobile numbers only (04 or +614).");return;}trusted.add(n);
+                }
+                if(trusted.isEmpty()||trusted.size()>10){warn("Choose one to ten trusted mobile numbers.");return;}
+                BackupSync.setVoice(this,trusted,true);VoiceDraftService.start(this);BackupSync.schedule(this);warn("Hands-free SMS enabled for "+trusted.size()+" trusted number(s).");
+            }).show();
+    }
     private void reviewVpsDrafts(){
         if(!BackupSync.enabled(this)||!BackupSync.paired(this)){warn("Enable VPS draft connection first.");return;}
         backupIO.execute(()->{try{
@@ -328,7 +348,7 @@ public final class MainActivity extends Activity {
             for(int i=0;i<data.length();i++){
                 org.json.JSONObject row=data.getJSONObject(i);String id=row.getString("id");
                 if(BackupSync.alreadyAttempted(this,id))continue;
-                org.json.JSONObject clear=BackupCrypto.decrypt(row,BackupSync.draftPrivate());clear.put("id",id);drafts.add(clear);labels.add(clear.getString("to"));
+                org.json.JSONObject clear;try{clear=BackupSync.clearDraft(this,row);}catch(Exception invalid){continue;}drafts.add(clear);labels.add(clear.getString("to"));
             }
             main.post(()->{if(drafts.isEmpty())warn("No pending VPS drafts.");else new AlertDialog.Builder(this).setTitle("Review VPS drafts").setItems(labels.toArray(new String[0]),(d,w)->reviewVpsDraft(drafts.get(w))).setNegativeButton("Close",null).show();});
         }catch(Exception ignored){main.post(()->warn("Couldn't load drafts. Check the VPS connection."));}});

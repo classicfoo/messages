@@ -6,6 +6,7 @@ from pathlib import Path
 
 DATA = Path(os.environ.get("SMS_BACKUP_DATA", "/var/www/message-backup/data"))
 PRIVATE = Path(os.environ.get("SMS_BACKUP_PRIVATE", "/var/lib/classicfoo-message-backup/private.pem"))
+VOICE_SIGNING = Path(os.environ.get("SMS_VOICE_SIGNING", "/var/lib/classicfoo-message-backup/voice-signing.pem"))
 DB = DATA / "archive.sqlite3"
 MAX_BODY = 1024 * 1024
 MAX_BATCH = 64
@@ -137,6 +138,7 @@ def cli():
     s=sub.add_parser("search");s.add_argument("--sender");s.add_argument("--contains");s.add_argument("--since",type=int,help="Unix timestamp seconds");s.add_argument("--limit",type=int,default=20)
     sub.add_parser("draft",help="Read JSON {to,body} from stdin; queued for phone review, never sends")
     sub.add_parser("draft-status")
+    sub.add_parser("voice-send",help="Queue exactly one short-lived, signed, user-confirmed SMS; phone must opt in and whitelist the recipient")
     a=parser.parse_args()
     os.umask(0o077)
     if a.cmd=="serve":
@@ -167,15 +169,30 @@ def cli():
                 matches.append(m)
             matches.sort(key=lambda m:int(m.get("date",0)),reverse=True)
             print(json.dumps(matches[:a.limit],ensure_ascii=False))
-        elif a.cmd=="draft":
+        elif a.cmd in ("draft","voice-send"):
             if get(c,"mode")!="drafts-v1" or not get(c,"token_hash") or not get(c,"phone_pub"):parser.error("pair phone first")
             p=json.load(sys.stdin)
             to=p.get("to","");body=p.get("body","")
             if not isinstance(to,str) or not re.fullmatch(r"\+?[0-9 ()-]{3,32}",to) or not isinstance(body,str) or not 1<=len(body)<=10000:parser.error("invalid recipient or message")
             ser,_,_=crypto();pub=ser.load_der_public_key(base64.b64decode(get(c,"phone_pub")))
-            rid=secrets.token_hex(32);expires=now()+86400;row=encrypt(rid,{"to":to,"body":body,"expires":expires},pub)
+            rid=secrets.token_hex(32)
+            if a.cmd=="voice-send":
+                # Only normal Australian mobile recipients, not premium/short/overseas numbers.
+                if not re.fullmatch(r"\+614[0-9]{8}",to):parser.error("voice send requires an exact Australian mobile number in +614 format")
+                if p.get("confirmed") is not True or len(body)>1000:parser.error("specific user confirmation and 1–1000 characters required")
+                if c.execute("SELECT count(*) FROM drafts WHERE state='pending' AND expires>=?",(now(),)).fetchone()[0]:parser.error("another draft is pending")
+                from cryptography.hazmat.primitives import hashes
+                from cryptography.hazmat.primitives.asymmetric import padding
+                expires=now()+300
+                command=json.dumps({"id":rid,"to":to,"body":body,"expires":expires,"mode":"voice-send-v1"},ensure_ascii=False,separators=(",",":")).encode()
+                key=ser.load_pem_private_key(VOICE_SIGNING.read_bytes(),password=None)
+                signature=key.sign(command,padding.PKCS1v15(),hashes.SHA256())
+                row=encrypt(rid,{"voiceCommand":base64.b64encode(command).decode(),"signature":base64.b64encode(signature).decode()},pub)
+            else:
+                expires=now()+86400
+                row=encrypt(rid,{"to":to,"body":body,"expires":expires},pub)
             c.execute("INSERT INTO drafts(id,wrapped,nonce,cipher,expires,state) VALUES(?,?,?,?,?,'pending')",row+(expires,))
-            print(json.dumps({"draft_id":rid,"status":"queued for phone review; not sent"}))
+            print(json.dumps({"draft_id":rid,"status":"queued signed voice send; not sent" if a.cmd=="voice-send" else "queued for phone review; not sent"}))
         elif a.cmd=="draft-status":
             print(json.dumps([{"id":r[0],"state":r[1],"expires":r[2]} for r in c.execute("SELECT id,state,expires FROM drafts ORDER BY expires DESC LIMIT 30")]))
 
