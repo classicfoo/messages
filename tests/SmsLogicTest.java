@@ -21,6 +21,10 @@ public final class SmsLogicTest {
   List<ContactSearch.Person> contacts=Arrays.asList(alex,grace);
   if(ContactSearch.filter(contacts,"alex").size()!=1||ContactSearch.filter(contacts,"+61 412").size()!=1||ContactSearch.filter(contacts,"0412").size()!=1||ContactSearch.filter(contacts,"陳").size()!=1)throw new AssertionError("name/number/unicode search");
   if(ContactSearch.filter(contacts,"no such person").size()!=0)throw new AssertionError("no results");
+  if(!"0412345678".equals(ContactSearch.resolveRecipient("Alex Chen","Alex Chen","0412 345 678")))throw new AssertionError("selected contact resolves to number");
+  if(ContactSearch.resolveRecipient("Alex Che","Alex Chen","0412 345 678")!=null)throw new AssertionError("modified label cannot use stale contact number");
+  if(!"0491570006".equals(ContactSearch.resolveRecipient("0491 570 006","Alex Chen","0412 345 678")))throw new AssertionError("manual number replaces previous selected contact");
+  if(ContactSearch.resolveRecipient("Alex Chen","","")!=null)throw new AssertionError("unselected name cannot send");
   System.out.println("Recipient validation and multipart send-state tests passed.");
  }
 }
