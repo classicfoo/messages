@@ -14,7 +14,7 @@ class Test(unittest.TestCase):
         pub=base64.b64encode(self.key.public_key().public_bytes(serialization.Encoding.DER,serialization.PublicFormat.SubjectPublicKeyInfo)).decode()
         with m.db() as c:
             m.setv(c,"pair_hash",m.digest("fixture-code"));m.setv(c,"pair_until",m.now()+900)
-            payload={"code":"fixture-code","device":"11111111-2222-3333-4444-555555555555","publicKey":pub}
+            payload={"code":"fixture-code","device":"11111111-2222-3333-4444-555555555555","publicKey":pub,"mode":"drafts-v1"}
             token=m.pair(c,payload)
             self.assertTrue(m.authorized(c,"Bearer "+token))
             self.assertFalse(m.authorized(c,"Bearer wrong"))
@@ -59,24 +59,27 @@ class HTTPTest(unittest.TestCase):
                     with urllib.request.urlopen(req,timeout=3) as r:return r.status,json.load(r)
                 except urllib.error.HTTPError as e:return e.code,json.load(e)
             try:
-                self.assertEqual(post("/v1/sync",{"records":[]})[0],401)
-                payload={"code":"test-code","device":"11111111-2222-3333-4444-555555555555","publicKey":pub}
+                self.assertEqual(post("/v1/sync",{"records":[]})[0],410)
+                payload={"code":"test-code","device":"11111111-2222-3333-4444-555555555555","publicKey":pub,"mode":"drafts-v1"}
+                self.assertEqual(post("/v1/pair",{k:v for k,v in payload.items() if k!="mode"})[0],401)
                 status,reply=post("/v1/pair",payload);self.assertEqual(status,200);token=reply["token"]
                 self.assertEqual(post("/v1/pair",payload)[0],401)
                 rid="e"*64;key=AESGCM.generate_key(bit_length=256);nonce=b"9"*12
                 wrapped=archive.public_key().encrypt(key,padding.OAEP(mgf=padding.MGF1(hashes.SHA256()),algorithm=hashes.SHA256(),label=None))
                 msg={"address":"fixture","body":"synthetic SMS","date":12345,"type":1}
                 row={"id":rid,"wrapped":base64.b64encode(wrapped).decode(),"nonce":base64.b64encode(nonce).decode(),"cipher":base64.b64encode(AESGCM(key).encrypt(nonce,json.dumps(msg).encode(),rid.encode())).decode()}
-                self.assertEqual(post("/v1/sync",{"records":[row]},token),(200,{"accepted":1}))
-                self.assertEqual(post("/v1/sync",{"records":[row]},token),(200,{"accepted":1}))
+                self.assertEqual(post("/v1/sync",{"records":[row]},token)[0],410)
+                self.assertEqual(post("/v1/sync",{"records":[row]},token)[0],410)
                 with m.db() as c:
-                    self.assertEqual(c.execute("SELECT count(*) FROM records").fetchone()[0],1)
-                    self.assertEqual(m.decrypt(c.execute("SELECT id,wrapped,nonce,cipher FROM records").fetchone(),archive),msg)
+                    self.assertEqual(c.execute("SELECT count(*) FROM records").fetchone()[0],0)
                     draft=m.encrypt("d"*64,{"to":"+61000000000","body":"synthetic draft"},phone.public_key())
                     c.execute("INSERT INTO drafts(id,wrapped,nonce,cipher,expires,state) VALUES(?,?,?,?,?,'pending')",draft+(m.now()+100,))
                 self.assertEqual(len(post("/v1/drafts",{},token)[1]["drafts"]),1)
                 self.assertEqual(post("/v1/draft-result",{"id":"d"*64,"state":"attempted"},token)[0],200)
                 self.assertEqual(post("/v1/drafts",{},token)[1]["drafts"],[])
+                self.assertEqual(post("/v1/draft-result",{"id":"d"*64,"state":"sent"},token)[0],200)
+                self.assertEqual(post("/v1/draft-result",{"id":"d"*64,"state":"attempted"},token)[0],200)
+                with m.db() as c:self.assertEqual(c.execute("SELECT state FROM drafts WHERE id=?",("d"*64,)).fetchone()[0],"sent")
                 self.assertEqual(post("/v1/search",{"q":"fixture"},token)[0],404)
             finally:server.shutdown();server.server_close()
 

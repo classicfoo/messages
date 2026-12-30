@@ -287,7 +287,7 @@ public final class MainActivity extends Activity {
     private String fullDate(long ms){return Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("EEE, d MMM · h:mm a",Locale.getDefault()));}
     private void inboxMenu(){
         ArrayList<String> options=new ArrayList<>(Arrays.asList("Mark all as read","Allow contact names","Android notification settings","Default messaging app settings"));
-        if(demo)options.add("Exit sample mode");else {options.add("Private VPS backup");options.add("Review VPS drafts");}
+        if(demo)options.add("Exit sample mode");else {options.add("VPS draft connection");options.add("Review VPS drafts");}
         new AlertDialog.Builder(this).setItems(options.toArray(new String[0]),(d,w)->{
             switch(w){
                 case 0: if(demo){for(ArrayList<SmsStore.Msg> ms:demoMessages.values())for(SmsStore.Msg m:ms)m.unread=false;loadInbox();}else io.execute(()->{try{SmsStore.markAllRead(this);}catch(RuntimeException ignored){}main.post(()->{if(inboxCache!=null)for(SmsStore.ThreadRow r:inboxCache)r.unread=false;invalidateInbox();renderCached(true);});});break;
@@ -302,34 +302,32 @@ public final class MainActivity extends Activity {
 
     private void backupMenu(){
         if(demo||!realReady()){warn("Set Messages as your default SMS app first.");return;}
-        SharedPreferences p=BackupSync.prefs(this);
         boolean paired=BackupSync.paired(this),on=BackupSync.enabled(this);
         String state=on?"On":paired?"Paused":"Off";
-        String last=p.getLong("last",0)>0?fullDate(p.getLong("last",0)):"Not yet";
-        String desc="Status: "+state+"\nMessages backed up: "+p.getInt("count",0)+"\nLast full sync: "+last+"\n"+p.getString("status","")+"\n\nStandard SMS only. Sent and received texts, phone numbers and dates are encrypted on this phone before uploading to your VPS. This includes private or verification messages. The VPS backup retains messages deleted from your phone. No automatic SMS sending.";
-        AlertDialog.Builder b=new AlertDialog.Builder(this).setTitle("Private VPS backup").setMessage(desc).setNegativeButton("Close",null);
+        String desc="Status: "+state+"\n\nThe VPS can send encrypted drafts to this phone for you to review. Your SMS history is never uploaded. Only your explicit Send SMS tap sends a message.";
+        AlertDialog.Builder b=new AlertDialog.Builder(this).setTitle("VPS draft connection").setMessage(desc).setNegativeButton("Close",null);
         if(!paired)b.setPositiveButton("Pair device",(d,w)->pairBackup());
-        else if(!on)b.setPositiveButton("Resume",(d,w)->{BackupSync.enable(this);warn("Backup resumed. It will catch up when online.");});
-        else b.setPositiveButton("Sync now",(d,w)->{BackupSync.schedule(this);warn("Sync queued. Check this screen for status.");}).setNeutralButton("Pause",(d,w)->{BackupSync.pause(this);warn("Backup paused. Existing encrypted copies remain on the VPS.");});
+        else if(!on)b.setPositiveButton("Resume",(d,w)->{BackupSync.enable(this);warn("Draft connection resumed.");});
+        else b.setPositiveButton("Review drafts",(d,w)->reviewVpsDrafts()).setNeutralButton("Pause",(d,w)->{BackupSync.pause(this);warn("Draft connection paused.");});
         if(paired&&!on)b.setNeutralButton("Re-pair",(d,w)->pairBackup());
         b.show();
     }
     private void pairBackup(){
         EditText code=new EditText(this);code.setSingleLine(true);code.setHint("One-time pairing code");code.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        LinearLayout box=col();box.setPadding(dp(18),dp(6),dp(18),dp(0));box.addView(text("This grants your VPS a private encrypted copy of your standard SMS history, including future texts and verification messages. Only enable on your own device. It does not enable automatic sending.",14,INK,false));box.addView(code);
-        new AlertDialog.Builder(this).setTitle("Enable encrypted backup").setView(box).setNegativeButton("Cancel",null).setPositiveButton("Pair & sync",(d,w)->{
+        LinearLayout box=col();box.setPadding(dp(18),dp(6),dp(18),dp(0));box.addView(text("Connect to your VPS to receive encrypted SMS drafts. Your existing texts stay on this phone. You review and approve each message before sending.",14,INK,false));box.addView(code);
+        new AlertDialog.Builder(this).setTitle("Pair draft connection").setView(box).setNegativeButton("Cancel",null).setPositiveButton("Pair",(d,w)->{
             String value=code.getText().toString().trim();code.setText("");
             if(value.isEmpty()){warn("Ask for a fresh VPS pairing code first.");return;}
-            backupIO.execute(()->{try{BackupSync.pair(getApplicationContext(),value);BackupSync.enable(getApplicationContext());main.post(()->warn("Paired. Encrypted backup is queued and will sync in the background."));}catch(Exception ignored){main.post(()->warn("Pairing failed. Check your internet connection or request a new pairing code."));}});
+            backupIO.execute(()->{try{BackupSync.pair(getApplicationContext(),value);BackupSync.enable(getApplicationContext());main.post(()->warn("Paired. Drafts will be available in Review VPS drafts."));}catch(Exception ignored){main.post(()->warn("Pairing failed. Check your internet connection or request a new pairing code."));}});
         }).show();
     }
     private void reviewVpsDrafts(){
-        if(!BackupSync.enabled(this)||!BackupSync.paired(this)){warn("Enable private VPS backup first.");return;}
+        if(!BackupSync.enabled(this)||!BackupSync.paired(this)){warn("Enable VPS draft connection first.");return;}
         backupIO.execute(()->{try{
             org.json.JSONArray data=BackupSync.drafts(this);ArrayList<org.json.JSONObject> drafts=new ArrayList<>();ArrayList<String> labels=new ArrayList<>();
             for(int i=0;i<data.length();i++){
                 org.json.JSONObject row=data.getJSONObject(i);String id=row.getString("id");
-                if(BackupSync.alreadyAttempted(this,id)){try{BackupSync.draftResult(this,id,"attempted");}catch(Exception ignored){}continue;}
+                if(BackupSync.alreadyAttempted(this,id))continue;
                 org.json.JSONObject clear=BackupCrypto.decrypt(row,BackupSync.draftPrivate());clear.put("id",id);drafts.add(clear);labels.add(clear.getString("to"));
             }
             main.post(()->{if(drafts.isEmpty())warn("No pending VPS drafts.");else new AlertDialog.Builder(this).setTitle("Review VPS drafts").setItems(labels.toArray(new String[0]),(d,w)->reviewVpsDraft(drafts.get(w))).setNegativeButton("Close",null).show();});
@@ -337,13 +335,13 @@ public final class MainActivity extends Activity {
     }
     private void reviewVpsDraft(org.json.JSONObject draft){
         String to=draft.optString("to"),body=draft.optString("body"),id=draft.optString("id");
-        if(id.isEmpty()||BackupSync.alreadyAttempted(this,id)||!BackupSync.enabled(this)||!realReady()){warn("Draft no longer available.");return;}
+        if(id.isEmpty()||draft.optLong("expires",0)<=System.currentTimeMillis()/1000||BackupSync.alreadyAttempted(this,id)||!BackupSync.enabled(this)||!realReady()){warn("Draft no longer available.");return;}
         new AlertDialog.Builder(this).setTitle("Send SMS to "+to+"?").setMessage(body).setNegativeButton("Cancel",null)
-            .setNeutralButton("Discard",(d,w)->{BackupSync.markAttempted(this,id);backupIO.execute(()->{try{BackupSync.draftResult(this,id,"discarded");main.post(()->warn("Draft discarded."));}catch(Exception ignored){main.post(()->warn("Draft hidden locally; server update pending."));}});})
+            .setNeutralButton("Discard",(d,w)->{BackupSync.recordReceipt(this,id,"discarded");BackupSync.schedule(this);warn("Draft discarded.");})
             .setPositiveButton("Send SMS",(d,w)->{
-                if(BackupSync.alreadyAttempted(this,id)||!BackupSync.enabled(this)||!realReady()){warn("Draft no longer available.");return;}
+                if(draft.optLong("expires",0)<=System.currentTimeMillis()/1000||BackupSync.alreadyAttempted(this,id)||!BackupSync.enabled(this)||!realReady()){warn("Draft no longer available.");return;}
                 BackupSync.markAttempted(this,id); // record before sending to avoid duplicate SMS after interruption
-                backupIO.execute(()->{String error=SmsSender.send(this,to,body);try{BackupSync.draftResult(this,id,"attempted");}catch(Exception ignored){}main.post(()->{if(error==null){invalidateInbox();warn("Submitted to your phone's SMS service. Check the conversation for delivery status.");}else warn(error+" Request a new draft if you want to retry.");});});
+                backupIO.execute(()->{String error=SmsSender.send(this,to,body,id);if(error!=null)BackupSync.recordReceipt(this,id,"failed");BackupSync.schedule(this);main.post(()->{if(error==null){invalidateInbox();warn("Submitted to your phone's SMS service. Check the conversation for delivery status.");}else warn(error+" Request a new draft if you want to retry.");});});
             }).show();
     }
     private void openThread(long id,String addr,String display){

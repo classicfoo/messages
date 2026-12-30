@@ -1,4 +1,4 @@
-"""Owner-only encrypted SMS archive. HTTP has no archive retrieval or send action."""
+"""Encrypted outgoing SMS draft relay. SMS archive uploads are disabled."""
 import argparse, base64, hashlib, hmac, json, os, re, secrets, sqlite3, sys, time, threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,6 +43,7 @@ def envelope(o):
     return tuple(o[k] for k in ("id","wrapped","nonce","cipher"))
 
 def pair(c,p):
+    if p.get("mode")!="drafts-v1": return None
     code=p.get("code",""); dev=p.get("device",""); pub=p.get("publicKey","")
     if not isinstance(code,str) or not isinstance(dev,str) or not DEVICE.fullmatch(dev): return None
     if len(code)>100 or not get(c,"pair_hash") or int(get(c,"pair_until","0"))<now() or not hmac.compare_digest(get(c,"pair_hash"),digest(code.strip())): return None
@@ -53,14 +54,14 @@ def pair(c,p):
     if not isinstance(key,RSAPublicKey) or key.key_size not in (2048,3072): raise ValueError("invalid device key")
     # One active device. Existing encrypted archive is retained.
     token=secrets.token_urlsafe(48)
-    setv(c,"token_hash",digest(token));setv(c,"device",dev);setv(c,"phone_pub",pub)
+    setv(c,"token_hash",digest(token));setv(c,"device",dev);setv(c,"phone_pub",pub);setv(c,"mode","drafts-v1")
     c.execute("DELETE FROM kv WHERE k IN ('pair_hash','pair_until')")
     c.execute("UPDATE drafts SET state='cancelled' WHERE state='pending'")
     return token
 def authorized(c, header):
     if not isinstance(header,str) or not header.startswith("Bearer ") or len(header)>200: return False
     token_hash=get(c,"token_hash")
-    return bool(token_hash) and hmac.compare_digest(token_hash,digest(header[7:]))
+    return get(c,"mode")=="drafts-v1" and bool(token_hash) and hmac.compare_digest(token_hash,digest(header[7:]))
 
 class Handler(BaseHTTPRequestHandler):
     server_version="MessageBackup"
@@ -76,10 +77,11 @@ class Handler(BaseHTTPRequestHandler):
         return self.response(404,{"error":"not found"})
     def do_POST(self):
         try:
+            if self.path=="/v1/sync": return self.response(410,{"error":"SMS history uploads disabled"})
             size=int(self.headers.get("Content-Length","0"))
             if size<1 or size>MAX_BODY: return self.response(413,{"error":"invalid size"})
             if not self.headers.get("Content-Type","").startswith("application/json"): return self.response(415,{"error":"invalid type"})
-            if self.path not in ("/v1/pair","/v1/sync","/v1/drafts","/v1/draft-result"): return self.response(404,{"error":"not found"})
+            if self.path not in ("/v1/pair","/v1/drafts","/v1/draft-result"): return self.response(404,{"error":"not found"})
             # Only bounded JSON, never log credentials, payload, or tokens.
             p=json.loads(self.rfile.read(size))
             if not isinstance(p,dict): raise ValueError("invalid input")
@@ -96,19 +98,12 @@ class Handler(BaseHTTPRequestHandler):
                     c.commit()
                     return self.response(200,{"token":token})
                 if not authorized(c,self.headers.get("Authorization","")): return self.response(401,{"error":"not authorized"})
-                if self.path=="/v1/sync":
-                    rows=p.get("records")
-                    if not isinstance(rows,list) or len(rows)>MAX_BATCH: raise ValueError("invalid batch")
-                    values=[envelope(row)+(now(),) for row in rows]
-                    c.executemany("INSERT OR IGNORE INTO records VALUES(?,?,?,?,?)",values)
-                    c.commit()
-                    return self.response(200,{"accepted":len(values)})
                 if self.path=="/v1/drafts":
                     items=c.execute("SELECT id,wrapped,nonce,cipher FROM drafts WHERE state='pending' AND expires>=? ORDER BY expires LIMIT 20",(now(),)).fetchall()
                     return self.response(200,{"drafts":[dict(zip(("id","wrapped","nonce","cipher"),r)) for r in items]})
                 rid=p.get("id"); state=p.get("state")
-                if not isinstance(rid,str) or not ID.fullmatch(rid) or state not in ("sent","discarded","attempted"): raise ValueError("invalid result")
-                c.execute("UPDATE drafts SET state=? WHERE id=? AND state='pending'",(state,rid))
+                if not isinstance(rid,str) or not ID.fullmatch(rid) or state not in ("sent","discarded","attempted","failed"): raise ValueError("invalid result")
+                c.execute("UPDATE drafts SET state=? WHERE id=? AND state IN ('pending','attempted')",(state,rid))
                 c.commit();return self.response(200,{"ok":True})
         except (ValueError,TypeError,KeyError,OverflowError): self.response(400,{"error":"invalid request"})
         except Exception: self.response(500,{"error":"request failed"})
@@ -173,13 +168,13 @@ def cli():
             matches.sort(key=lambda m:int(m.get("date",0)),reverse=True)
             print(json.dumps(matches[:a.limit],ensure_ascii=False))
         elif a.cmd=="draft":
-            if not get(c,"token_hash") or not get(c,"phone_pub"):parser.error("pair phone first")
+            if get(c,"mode")!="drafts-v1" or not get(c,"token_hash") or not get(c,"phone_pub"):parser.error("pair phone first")
             p=json.load(sys.stdin)
             to=p.get("to","");body=p.get("body","")
             if not isinstance(to,str) or not re.fullmatch(r"\+?[0-9 ()-]{3,32}",to) or not isinstance(body,str) or not 1<=len(body)<=10000:parser.error("invalid recipient or message")
             ser,_,_=crypto();pub=ser.load_der_public_key(base64.b64decode(get(c,"phone_pub")))
-            rid=secrets.token_hex(32);row=encrypt(rid,{"to":to,"body":body},pub)
-            c.execute("INSERT INTO drafts(id,wrapped,nonce,cipher,expires,state) VALUES(?,?,?,?,?,'pending')",row+(now()+86400,))
+            rid=secrets.token_hex(32);expires=now()+86400;row=encrypt(rid,{"to":to,"body":body,"expires":expires},pub)
+            c.execute("INSERT INTO drafts(id,wrapped,nonce,cipher,expires,state) VALUES(?,?,?,?,?,'pending')",row+(expires,))
             print(json.dumps({"draft_id":rid,"status":"queued for phone review; not sent"}))
         elif a.cmd=="draft-status":
             print(json.dumps([{"id":r[0],"state":r[1],"expires":r[2]} for r in c.execute("SELECT id,state,expires FROM drafts ORDER BY expires DESC LIMIT 30")]))

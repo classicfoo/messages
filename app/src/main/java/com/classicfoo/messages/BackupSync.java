@@ -2,8 +2,6 @@ package com.classicfoo.messages;
 
 import android.app.job.*;
 import android.content.*;
-import android.database.Cursor;
-import android.database.sqlite.*;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import org.json.*;
@@ -12,7 +10,6 @@ import java.net.*;
 import javax.net.ssl.HttpsURLConnection;
 import java.nio.charset.StandardCharsets;
 import java.security.*;
-import java.security.spec.X509EncodedKeySpec;
 import javax.crypto.*;
 import javax.crypto.spec.GCMParameterSpec;
 import java.util.*;
@@ -20,10 +17,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 final class BackupSync {
     private static final String HOST="https://message-backup.classicfoo.com";
-    private static final String AES="messages-backup-token", RSA="messages-backup-draft-key";
-    private static final int IMMEDIATE=81031, PERIODIC=81032;
+    private static final String AES="messages-drafts-token-v1", RSA="messages-drafts-key-v1";
+    private static final int IMMEDIATE=81033, PERIODIC=81034;
     static final AtomicBoolean BUSY=new AtomicBoolean();
-    static SharedPreferences prefs(Context c){return c.getSharedPreferences("private_backup",Context.MODE_PRIVATE);}
+    static SharedPreferences prefs(Context c){return c.getSharedPreferences("private_drafts_v1",Context.MODE_PRIVATE);}
     static boolean enabled(Context c){return prefs(c).getBoolean("enabled",false);}
     static boolean paired(Context c){return prefs(c).contains("token");}
     static KeyStore keystore()throws Exception{KeyStore k=KeyStore.getInstance("AndroidKeyStore");k.load(null);return k;}
@@ -82,7 +79,7 @@ final class BackupSync {
     static void pair(Context c,String code)throws Exception{
         if(!SmsStore.ready(c))throw new IOException("Default SMS access required");
         JSONObject result=post("/v1/pair",new JSONObject().put("code",code.trim()).put("device",device(c))
-            .put("publicKey",BackupCrypto.b64(draftPublic().getEncoded())),null);
+            .put("mode","drafts-v1").put("publicKey",BackupCrypto.b64(draftPublic().getEncoded())),null);
         String token=result.getString("token");if(token.length()<40)throw new IOException("Invalid response");
         saveToken(c,token);
     }
@@ -94,58 +91,50 @@ final class BackupSync {
     static void schedule(Context c){
         if(!enabled(c)||!paired(c)||!SmsStore.ready(c))return;
         JobScheduler s=c.getSystemService(JobScheduler.class);if(s==null)return;
+        s.cancel(81031);s.cancel(81032);
         ComponentName service=new ComponentName(c,BackupJobService.class);
         if(s.getPendingJob(IMMEDIATE)==null)s.schedule(new JobInfo.Builder(IMMEDIATE,service).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setBackoffCriteria(30000,JobInfo.BACKOFF_POLICY_EXPONENTIAL).build());
         if(s.getPendingJob(PERIODIC)==null)s.schedule(new JobInfo.Builder(PERIODIC,service).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setPersisted(true).setPeriodic(15*60*1000L).build());
     }
-    private static PublicKey archiveKey(Context c)throws Exception{
-        try(InputStream in=c.getResources().openRawResource(R.raw.backup_public_key)){
-            ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] buf=new byte[1024];int n;while((n=in.read(buf))!=-1)out.write(buf,0,n);return KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(out.toByteArray()));
-        }
-    }
-    static final class Checkpoint extends SQLiteOpenHelper {
-        Checkpoint(Context c){super(c,"backup_checkpoint",null,1);}
-        public void onCreate(SQLiteDatabase d){d.execSQL("CREATE TABLE synced(id TEXT PRIMARY KEY)");}
-        public void onUpgrade(SQLiteDatabase d,int oldV,int newV){}
-    }
-    private static void upload(Context c,SQLiteDatabase d,JSONArray batch,List<String> keys)throws Exception{
-        if(batch.length()==0)return;
-        if(!enabled(c)||!SmsStore.ready(c)||Thread.currentThread().isInterrupted())throw new IOException("Sync paused");
-        JSONObject ack=post("/v1/sync",new JSONObject().put("records",batch),getToken(c));
-        if(ack.getInt("accepted")!=keys.size())throw new IOException("Incomplete acknowledgement");
-        d.beginTransaction();try{for(String key:keys){ContentValues v=new ContentValues();v.put("id",key);d.insertWithOnConflict("synced",null,v,SQLiteDatabase.CONFLICT_IGNORE);}d.setTransactionSuccessful();}finally{d.endTransaction();}
-    }
+    // This job only checks the outgoing draft inbox and submits status receipts.
+    // It never queries or uploads the SMS provider.
     static void sync(Context c)throws Exception{
         if(!enabled(c)||!SmsStore.ready(c)||!paired(c))return;
-        if(!BUSY.compareAndSet(false,true))throw new IOException("Sync busy");
-        try(Checkpoint checkpoint=new Checkpoint(c)){
-            SQLiteDatabase d=checkpoint.getWritableDatabase();
-            HashSet<String> done=new HashSet<>();try(Cursor cur=d.query("synced",new String[]{"id"},null,null,null,null,null)){while(cur.moveToNext())done.add(cur.getString(0));}
-            PublicKey pub=archiveKey(c);String device=device(c);
-            JSONArray batch=new JSONArray();List<String> keys=new ArrayList<>();int estimated=0;
-            try(Cursor cur=c.getContentResolver().query(SmsStore.SMS,SmsStore.PROJECTION,"type IN (1,2)",null,"_id ASC")){
-                if(cur==null)throw new IOException("SMS unavailable");
-                while(cur.moveToNext()){
-                    if(!enabled(c)||Thread.currentThread().isInterrupted())throw new IOException("Sync paused");
-                    SmsStore.Msg m=SmsStore.row(cur);
-                    String id=BackupCrypto.hash(device+":"+m.id+":"+m.date+":"+m.type);
-                    if(done.contains(id))continue;
-                    JSONObject item=BackupCrypto.encrypt(id,new JSONObject().put("address",m.address).put("body",m.body).put("date",m.date).put("type",m.type),pub);
-                    int len=item.toString().length();
-                    if(batch.length()>=48||estimated+len>700000){upload(c,d,batch,keys);batch=new JSONArray();keys=new ArrayList<>();estimated=0;}
-                    batch.put(item);keys.add(id);estimated+=len;
+        if(!BUSY.compareAndSet(false,true))return;
+        try{
+            flushReceipts(c);
+            JSONArray pending=drafts(c);
+            boolean unseen=false;
+            for(int i=0;i<pending.length();i++){
+                String id=pending.getJSONObject(i).getString("id");
+                if(!alreadyAttempted(c,id)&&!prefs(c).getBoolean("noticed_"+id,false)){
+                    unseen=true;prefs(c).edit().putBoolean("noticed_"+id,true).apply();
                 }
             }
-            upload(c,d,batch,keys);
-            try(Cursor count=d.rawQuery("SELECT COUNT(*) FROM synced",null)){if(count.moveToFirst())prefs(c).edit().putInt("count",count.getInt(0)).putLong("last",System.currentTimeMillis()).putString("status","Synced").apply();}
-        }catch(Exception ex){prefs(c).edit().putString("status","Sync pending — will retry").apply();throw ex;}finally{BUSY.set(false);}
+            if(unseen)Alerts.show(c,319,"Draft ready for review","Open Messages and choose Review VPS drafts.",null);
+        }finally{BUSY.set(false);}
+    }
+    static void flushReceipts(Context c)throws Exception{
+        if(!enabled(c)||!paired(c))return;
+        for(Map.Entry<String,?> entry:prefs(c).getAll().entrySet()){
+            if(!entry.getKey().startsWith("receipt_")||!(entry.getValue() instanceof String))continue;
+            String state=(String)entry.getValue(), id=entry.getKey().substring(8);
+            draftResult(c,id,state);
+            synchronized(BackupSync.class){
+                if(state.equals(prefs(c).getString(entry.getKey(),"")))prefs(c).edit().remove(entry.getKey()).commit();
+            }
+        }
     }
     static JSONArray drafts(Context c)throws Exception{
-        if(!paired(c)||!enabled(c))throw new IOException("Enable backup first");
+        if(!paired(c)||!enabled(c))throw new IOException("Enable draft connection first");
         return post("/v1/drafts",new JSONObject(),getToken(c)).getJSONArray("drafts");
     }
     static boolean alreadyAttempted(Context c,String id){return prefs(c).getBoolean("draft_"+id,false);}
-    static void markAttempted(Context c,String id){prefs(c).edit().putBoolean("draft_"+id,true).commit();}
+    static synchronized void markAttempted(Context c,String id){recordReceipt(c,id,"attempted");}
+    static synchronized void recordReceipt(Context c,String id,String state){
+        if(id==null||!id.matches("[0-9a-f]{64}"))return;
+        prefs(c).edit().putBoolean("draft_"+id,true).putString("receipt_"+id,state).commit();
+    }
     static void draftResult(Context c,String id,String status)throws Exception{
         post("/v1/draft-result",new JSONObject().put("id",id).put("state",status),getToken(c));
     }

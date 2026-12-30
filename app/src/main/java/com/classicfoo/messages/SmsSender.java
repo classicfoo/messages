@@ -9,7 +9,8 @@ import java.util.*;
 final class SmsSender {
     static final String ACTION="com.classicfoo.messages.SENT";
     static int defaultSub(){return SubscriptionManager.getDefaultSmsSubscriptionId();}
-    static String send(Context c,String address,String body){
+    static String send(Context c,String address,String body){return send(c,address,body,null);}
+    static String send(Context c,String address,String body,String draftId){
         if(!SmsStore.canSend(c))return "Messages needs default SMS access and permission.";
         String to=SmsLogic.recipient(address);
         if(to==null)return "Enter a valid phone number.";
@@ -25,7 +26,7 @@ final class SmsSender {
             uri=SmsStore.outgoing(c,to,body,sub);
             if(uri==null)return "Couldn't save outgoing SMS. Nothing sent.";
             long id=ContentUris.parseId(uri);
-            c.getSharedPreferences("send_results",Context.MODE_PRIVATE).edit().putInt(id+".total",parts.size()).putStringSet(id+".done",new HashSet<>()).putBoolean(id+".failed",false).commit();
+            c.getSharedPreferences("send_results",Context.MODE_PRIVATE).edit().putInt(id+".total",parts.size()).putStringSet(id+".done",new HashSet<>()).putBoolean(id+".failed",false).putString(id+".draft",draftId).commit();
             ArrayList<PendingIntent> results=new ArrayList<>();
             for(int i=0;i<parts.size();i++){
                 Intent result=new Intent(c,SentReceiver.class).setAction(ACTION).setData(Uri.parse("messages-result://sent/"+id+"/"+i)).putExtra("smsId",id).putExtra("part",i);
@@ -47,8 +48,10 @@ final class SmsSender {
         boolean failed=p.getBoolean(id+".failed",false)||!ok;
         if(!"sending".equals(SmsLogic.result(done.size(),total,failed))){
             try{SmsStore.markSent(c,ContentUris.withAppendedId(SmsStore.SMS,id),!failed);}catch(RuntimeException ignored){}
-            p.edit().remove(id+".total").remove(id+".done").remove(id+".failed").apply();
-            if(failed)Alerts.failure(c,id);else BackupSync.schedule(c);
+            String draftId=p.getString(id+".draft",null);
+            p.edit().remove(id+".total").remove(id+".done").remove(id+".failed").remove(id+".draft").apply();
+            if(draftId!=null){BackupSync.recordReceipt(c,draftId,failed?"failed":"sent");BackupSync.schedule(c);}
+            if(failed)Alerts.failure(c,id);
         }else p.edit().putStringSet(id+".done",done).putBoolean(id+".failed",failed).apply();
     }
 }
