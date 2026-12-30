@@ -16,12 +16,5 @@ final class ContactSearch {
     static boolean matches(Person p,String raw){String q=folded(raw);if(q.isEmpty()||folded(p.name).contains(q))return true;
         if(!q.matches("[+0-9\\s().-]+"))return false;String d=digits(q);if(d.isEmpty())return false;
         for(NumberOption n:p.numbers)if(digits(n.number).contains(d)||digits(n.key).contains(d))return true;return false;}
-    // A name is never a destination unless the user selected its exact number.
-    // Editing the displayed label clears the selection in the UI.
-    static String resolveRecipient(String typed,String label,String selected){
-        if(typed!=null&&label!=null&&!label.isEmpty()&&typed.equals(label)&&selected!=null&&!selected.isEmpty())
-            return SmsLogic.recipient(selected);
-        return SmsLogic.recipient(typed);
-    }
     static List<Person> filter(List<Person> all,String q){List<Person> found=new ArrayList<>();for(Person p:all)if(matches(p,q))found.add(p);return found;}
 }
